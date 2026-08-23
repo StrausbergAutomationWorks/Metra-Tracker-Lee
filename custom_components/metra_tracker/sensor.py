@@ -35,6 +35,25 @@ from .utils import (
 from .schedule import async_get_next_scheduled_trips
 
 
+# Live-position slots. Sized from Metra's own GTFS static schedule by counting
+# maximum concurrent trips per route:
+#
+#   ME      14 @ 07:20      BNSF    13 @ 07:15      UP-N   10 @ 17:32
+#   UP-NW   14 @ 07:07      RI      10 @ 07:04      UP-W   10 @ 18:25
+#   MD-N     9 @ 07:05      MD-W     9 @ 17:22      SWS     5 @ 07:27
+#   NCS      4 @ 07:10      HC       2 @ 06:25
+#
+# Worst case is 14 (ME and UP-NW at morning rush), so 18 leaves genuine
+# headroom on every line rather than sitting exactly at the limit. The route
+# filter follows ctx.route_id, so this must cover whichever line is configured
+# - not just UP-W. Empty slots cost nothing: no API calls, no work, just an
+# entity reporting 'idle'.
+#
+# Per-trip entities are not an option: Metra publishes 662 UP-W trips and
+# 1,780 on ME across all service patterns.
+LIVE_TRAIN_SLOTS = 18
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -64,6 +83,14 @@ async def async_setup_entry(
     ]
     async_add_entities(trainsensors, update_before_add=True)
 
+    # Live position entities. Additive: the three arrival sensors above are
+    # untouched, and anything consuming them keeps working unchanged.
+    livesensors = [
+        MetraLiveTrainSensor(coordinator, entry, slot, device)
+        for slot in range(1, LIVE_TRAIN_SLOTS + 1)
+    ]
+    async_add_entities(livesensors, update_before_add=True)
+
     hass.data[DOMAIN][entry.entry_id].update(
         {"device": device, "sensors": trainsensors}
     )
@@ -90,6 +117,11 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
 
         self._tz = get_time_zone("America/Chicago")
         self._ctx = None  # RouteContext, built lazily
+
+        # Sticky trip_id -> slot assignment. Without stickiness the slot order
+        # reshuffles whenever a train enters or leaves service, and map markers
+        # jump between entities instead of moving smoothly.
+        self._slot_by_trip: dict[str, int] = {}
 
     @property
     def ctx(self):
@@ -181,6 +213,128 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
 
         return realtime
 
+    def _assign_slots(
+        self, positions_by_trip: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any] | None]:
+        """Place live trains into stable slots.
+
+        A trip keeps its slot for the whole of its run; the slot is released
+        only once the trip stops appearing in the feed. Trains are NOT filtered
+        by movement - Metra reports speed 0 for everything, and a halted train
+        is exactly when its position matters most.
+        """
+        live_ids = set(positions_by_trip)
+
+        # release slots whose trip has finished
+        for trip_id in [t for t in self._slot_by_trip if t not in live_ids]:
+            del self._slot_by_trip[trip_id]
+
+        taken = set(self._slot_by_trip.values())
+        for trip_id in sorted(live_ids):
+            if trip_id in self._slot_by_trip:
+                continue
+            free = next(
+                (i for i in range(LIVE_TRAIN_SLOTS) if i not in taken), None
+            )
+            if free is None:
+                _LOGGER.debug(
+                    "More than %s live trains; %s not shown",
+                    LIVE_TRAIN_SLOTS, trip_id,
+                )
+                break
+            self._slot_by_trip[trip_id] = free
+            taken.add(free)
+
+        slots: list[dict[str, Any] | None] = [None] * LIVE_TRAIN_SLOTS
+        for trip_id, idx in self._slot_by_trip.items():
+            data = dict(positions_by_trip[trip_id])
+            data["trip_id"] = trip_id
+            slots[idx] = data
+        return slots
+
+    async def _fetch_positions_by_trip(self, session) -> dict[str, dict[str, Any]]:
+        """Return live vehicle positions indexed by trip_id for our configured route.
+
+        Mirrors _fetch_realtime_by_trip but reads the sibling /positions feed,
+        which carries VehiclePosition records (lat/lon/bearing) rather than
+        StopTimeUpdates. Both feeds key on trip_id, so positions join directly
+        onto the trips already being tracked.
+
+        Failures are swallowed and logged: position data is a bonus, and a
+        problem here must never take the arrival times down with it.
+        """
+        if not self._api_token:
+            return {}
+
+        url = (
+            "https://gtfspublic.metrarr.com/gtfs/public/positions"
+            f"?api_token={self._api_token}"
+        )
+        positions: dict[str, dict[str, Any]] = {}
+
+        try:
+            async with session.get(url, timeout=15) as response:
+                if response.status != 200:
+                    _LOGGER.debug("Positions request failed HTTP %s", response.status)
+                    return {}
+                raw_bytes = await response.read()
+
+            feed_cls = getattr(gtfs_realtime_pb2, "FeedMessage", None)
+            if feed_cls is None:
+                return {}
+            feed = feed_cls()  # type: ignore[operator]
+            feed.ParseFromString(raw_bytes)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Could not fetch/decode positions feed.", exc_info=True)
+            return {}
+
+        ctx = self._ctx
+        if ctx is None:
+            return {}
+
+        feed_ts = int(getattr(feed.header, "timestamp", 0) or 0)
+
+        for entity in feed.entity:
+            if not entity.HasField("vehicle"):
+                continue
+
+            veh = entity.vehicle
+            trip = veh.trip
+
+            # Most entities in this feed carry an empty route_id (deadheads and
+            # equipment moves); those are skipped by the route filter.
+            if (trip.route_id or "").strip() != ctx.route_id:
+                continue
+
+            trip_id = (trip.trip_id or "").strip()
+            if not trip_id:
+                continue
+
+            pos = veh.position
+            lat = getattr(pos, "latitude", None)
+            lon = getattr(pos, "longitude", None)
+            if not lat or not lon:
+                continue
+
+            veh_ts = int(getattr(veh, "timestamp", 0) or 0)
+            positions[trip_id] = {
+                "latitude": round(float(lat), 6),
+                "longitude": round(float(lon), 6),
+                "bearing": (
+                    round(float(pos.bearing)) if getattr(pos, "bearing", None) else None
+                ),
+                # Metra leaves speed at 0 in practice - kept for completeness.
+                "speed": (
+                    round(float(pos.speed), 1) if getattr(pos, "speed", None) else None
+                ),
+                "vehicle_label": (veh.vehicle.label or veh.vehicle.id or "").strip()
+                or None,
+                "current_stop_id": (veh.stop_id or "").strip() or None,
+                "position_age_s": (feed_ts - veh_ts) if (feed_ts and veh_ts) else None,
+            }
+
+        return positions
+
     async def _async_update_data(self) -> dict[str, Any]:
         current_time = ha_now(self._tz)
 
@@ -221,6 +375,9 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
 
             # 2) Realtime overlay
             realtime_by_trip = await self._fetch_realtime_by_trip(session)
+
+            # 2b) Live vehicle positions overlay (best-effort)
+            positions_by_trip = await self._fetch_positions_by_trip(session)
 
             trains: list[dict[str, Any]] = []
 
@@ -268,6 +425,10 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
                         "direction_id": s.get("direction_id"),
                         "service_id": s.get("service_id"),
                         "route_id": s.get("route_id") or ctx.route_id,
+                        # Live position, when this trip is actually moving.
+                        # Absent entirely when not running, so the map does not
+                        # show a stale marker.
+                        **(positions_by_trip.get(trip_id) or {}),
                     }
                 )
 
@@ -299,6 +460,7 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
                             "scheduled_end_full": None,
                             "delay_min": live.get("delay_min"),
                             "route_id": ctx.route_id,
+                            **(positions_by_trip.get(trip_id) or {}),
                         }
                     )
 
@@ -307,6 +469,7 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
 
             return {
                 "trains": trains,
+                "live_trains": self._assign_slots(positions_by_trip),
                 "count": len(trains),
                 "last_update": current_time.isoformat(),
                 "line_name": ctx.route_label,
@@ -317,6 +480,78 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
         except Exception as ex:  # noqa: BLE001
             _LOGGER.exception("Error fetching or decoding GTFS data: %s", ex)
             return {"error": str(ex)}
+
+
+class MetraLiveTrainSensor(SensorEntity):
+    """One slot in the live-position pool: a train currently on the route.
+
+    State is the train number when a train occupies the slot, otherwise
+    'idle'. Latitude/longitude are published only when occupied, so Home
+    Assistant's map plots the train while it runs and shows nothing - rather
+    than a stale marker - once it has finished.
+    """
+
+    _attr_icon = "mdi:train-variant"
+    _attr_should_poll = False
+
+    def __init__(self, coordinator, entry: ConfigEntry, slot: int, device) -> None:
+        self._coordinator = coordinator
+        self._slot = slot
+        self._attr_name = f"{entry.title} Live Train {slot}"
+        self._attr_unique_id = f"{entry.entry_id}_live_train_{slot}"
+        self._device = device
+
+    @property
+    def device_info(self):
+        return {"identifiers": self._device.identifiers}
+
+    def _train(self) -> dict[str, Any] | None:
+        slots = (self._coordinator.data or {}).get("live_trains") or []
+        if self._slot - 1 < len(slots):
+            return slots[self._slot - 1]
+        return None
+
+    @property
+    def state(self) -> str:
+        train = self._train()
+        if not train:
+            return "idle"
+        return train.get("vehicle_label") or train.get("trip_id") or "running"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        train = self._train()
+        if not train:
+            return {"slot": self._slot, "occupied": False}
+
+        attrs: dict[str, Any] = {
+            "slot": self._slot,
+            "occupied": True,
+            "trip_id": train.get("trip_id"),
+            "vehicle_label": train.get("vehicle_label"),
+            "bearing": train.get("bearing"),
+            "speed": train.get("speed"),
+            "current_stop_id": train.get("current_stop_id"),
+            "position_age_s": train.get("position_age_s"),
+            "last_update": (self._coordinator.data or {}).get("last_update"),
+            "line_name": (self._coordinator.data or {}).get("line_name"),
+        }
+        # HA's map keys on these exact attribute names.
+        if train.get("latitude") is not None and train.get("longitude") is not None:
+            attrs["latitude"] = train["latitude"]
+            attrs["longitude"] = train["longitude"]
+        return attrs
+
+    @property
+    def available(self) -> bool:
+        return self._coordinator.last_update_success and "error" not in (
+            self._coordinator.data or {}
+        )
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self._coordinator.async_add_listener(self.async_write_ha_state)
+        )
 
 
 class MetraTrainSensor(SensorEntity):
@@ -418,6 +653,23 @@ class MetraTrainSensor(SensorEntity):
                     "route_id": train.get("route_id"),
                 }
             )
+
+            # Live position. Only published when the train is actually
+            # reporting - HA's map keys on the literal attribute names
+            # 'latitude' and 'longitude', and will plot this entity
+            # automatically once both are present.
+            if train.get("latitude") is not None and train.get("longitude") is not None:
+                base_attrs.update(
+                    {
+                        "latitude": train.get("latitude"),
+                        "longitude": train.get("longitude"),
+                        "bearing": train.get("bearing"),
+                        "speed": train.get("speed"),
+                        "vehicle_label": train.get("vehicle_label"),
+                        "current_stop_id": train.get("current_stop_id"),
+                        "position_age_s": train.get("position_age_s"),
+                    }
+                )
 
         return base_attrs
 
