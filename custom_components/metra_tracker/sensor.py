@@ -85,11 +85,41 @@ async def async_setup_entry(
 
     # Live position entities. Additive: the three arrival sensors above are
     # untouched, and anything consuming them keeps working unchanged.
-    livesensors = [
-        MetraLiveTrainSensor(coordinator, entry, slot, device)
-        for slot in range(1, LIVE_TRAIN_SLOTS + 1)
-    ]
-    async_add_entities(livesensors, update_before_add=True)
+    # Live positions belong to the ROUTE, not to this entry. Ben's design is
+    # directional - a user typically adds "my station -> downtown" AND
+    # "downtown -> my station", both on the same line - so creating live slots
+    # per entry would duplicate every train. Exactly one entry per route_id
+    # owns them; the rest skip.
+    route_id = (entry.data.get(CONF_LINE) or "").strip()
+    owners = hass.data.setdefault(DOMAIN, {}).setdefault("_live_owner", {})
+    if route_id and owners.get(route_id) in (None, entry.entry_id):
+        owners[route_id] = entry.entry_id
+
+        # Entities are named from the ROUTE, not entry.title, so their ids stay
+        # stable if ownership ever moves to a sibling entry.
+        live_device = device_registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            configuration_url="https://metra.com/metra-gtfs-api",
+            identifiers={(DOMAIN, f"live_{route_id}")},
+            manufacturer="Metra",
+            # Device name is the bare route id on purpose. HA composes
+            # "<device name> <entity name>", so "UP-W" + "Live Train 2" gives
+            # sensor.up_w_live_train_2. Naming the device "UP-W Live Trains"
+            # produced sensor.up_w_live_trains_up_w_live_train_2.
+            name=route_id,
+        )
+        livesensors = [
+            MetraLiveTrainSensor(coordinator, entry, slot, live_device, route_id)
+            for slot in range(1, LIVE_TRAIN_SLOTS + 1)
+        ]
+        async_add_entities(livesensors, update_before_add=True)
+        _LOGGER.debug("Entry %s owns live positions for route %s",
+                      entry.entry_id, route_id)
+    else:
+        _LOGGER.debug(
+            "Route %s already served by entry %s; skipping live slots for %s",
+            route_id, owners.get(route_id), entry.entry_id,
+        )
 
     hass.data[DOMAIN][entry.entry_id].update(
         {"device": device, "sensors": trainsensors}
@@ -493,12 +523,20 @@ class MetraLiveTrainSensor(SensorEntity):
 
     _attr_icon = "mdi:train-variant"
     _attr_should_poll = False
+    # Without this the device name is prepended to a name that already
+    # contains it, doubling the prefix in the entity id.
+    _attr_has_entity_name = True
 
-    def __init__(self, coordinator, entry: ConfigEntry, slot: int, device) -> None:
+    def __init__(self, coordinator, entry: ConfigEntry, slot: int, device,
+                 route_id: str = "") -> None:
         self._coordinator = coordinator
         self._slot = slot
-        self._attr_name = f"{entry.title} Live Train {slot}"
-        self._attr_unique_id = f"{entry.entry_id}_live_train_{slot}"
+        self._route_id = route_id
+        # Named and keyed by ROUTE so the ids survive a change of owning entry.
+        # Entity name carries ONLY the distinguishing part; HA prepends the
+        # device name (the route id).
+        self._attr_name = f"Live Train {slot}"
+        self._attr_unique_id = f"{DOMAIN}_live_{route_id or entry.entry_id}_{slot}"
         self._device = device
 
     @property
