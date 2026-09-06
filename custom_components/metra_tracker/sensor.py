@@ -52,6 +52,7 @@ from .schedule import async_get_next_scheduled_trips
 # cycle reuses the result, while nothing is ever carried across two cycles.
 # When siblings fall outside the window this simply behaves as it always has.
 _FEED_CACHE_KEY = "_tripupdates_feed_cache"
+_POSITIONS_CACHE_KEY = "_positions_feed_cache"
 _FEED_CACHE_TTL = max(1, DEFAULT_SCAN_INTERVAL - 5)
 
 
@@ -149,6 +150,107 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
         # coordinator retries rather than inheriting the error.
         cache[_FEED_CACHE_KEY] = (time.monotonic(), feed)
         return feed
+
+    async def _fetch_positions_feed(self, session) -> dict[str, dict[str, Any]]:
+        """Return every reporting vehicle in the /positions feed, by trip_id.
+
+        Cached and shared exactly like the tripupdates feed, and for the same
+        reason: the endpoint takes no route parameter, so one request returns
+        the whole system.
+
+        Deliberately unfiltered. Each record carries its own route_id and
+        _positions_for_route selects from it, so a second config entry on
+        another line reuses this result rather than repeating the request.
+
+        Failures are swallowed and logged. Position data is a bonus, and a
+        problem here must never take the arrival times down with it.
+        """
+        if not self._api_token:
+            return {}
+
+        cache = self.hass.data.setdefault(DOMAIN, {})
+        cached = cache.get(_POSITIONS_CACHE_KEY)
+        if cached is not None and (time.monotonic() - cached[0]) < _FEED_CACHE_TTL:
+            return cached[1]
+
+        url = (
+            "https://gtfspublic.metrarr.com/gtfs/public/positions"
+            f"?api_token={self._api_token}"
+        )
+        positions: dict[str, dict[str, Any]] = {}
+
+        try:
+            async with session.get(url, timeout=15) as response:
+                if response.status != 200:
+                    _LOGGER.debug("Positions request failed HTTP %s", response.status)
+                    return {}
+                raw_bytes = await response.read()
+
+            feed_cls = getattr(gtfs_realtime_pb2, "FeedMessage", None)
+            if feed_cls is None:
+                return {}
+            feed = feed_cls()  # type: ignore[operator]
+            feed.ParseFromString(raw_bytes)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Could not fetch/decode positions feed.", exc_info=True)
+            return {}
+
+        feed_ts = int(getattr(feed.header, "timestamp", 0) or 0)
+
+        for entity in feed.entity:
+            if not entity.HasField("vehicle"):
+                continue
+
+            veh = entity.vehicle
+            trip = veh.trip
+
+            # Most vehicles in this feed carry an empty route_id and cannot be
+            # attributed to a line at all. Dropped once here rather than in
+            # every route's filter, since no route filter would claim them.
+            route_id = (trip.route_id or "").strip()
+            if not route_id:
+                continue
+
+            trip_id = (trip.trip_id or "").strip()
+            if not trip_id:
+                continue
+
+            pos = veh.position
+            lat = getattr(pos, "latitude", None)
+            lon = getattr(pos, "longitude", None)
+            if not lat or not lon:
+                continue
+
+            veh_ts = int(getattr(veh, "timestamp", 0) or 0)
+            positions[trip_id] = {
+                "route_id": route_id,
+                "latitude": round(float(lat), 6),
+                "longitude": round(float(lon), 6),
+                # GTFS-RT defines VehiclePosition.bearing as the direction the
+                # vehicle is travelling, which is course rather than heading.
+                # A train's heading is not reported separately, so there is no
+                # heading value to publish.
+                "course": (
+                    round(float(pos.bearing)) if getattr(pos, "bearing", None) else None
+                ),
+                "current_stop_id": (veh.stop_id or "").strip() or None,
+                # Computed from the feed's own timestamps rather than from when
+                # we fetched, so it stays honest across a cached read.
+                "position_age_s": (feed_ts - veh_ts) if (feed_ts and veh_ts) else None,
+            }
+
+        cache[_POSITIONS_CACHE_KEY] = (time.monotonic(), positions)
+        return positions
+
+    async def _positions_for_route(self, session) -> dict[str, dict[str, Any]]:
+        """Positions for this entry's route, from the shared system-wide feed."""
+        feed = await self._fetch_positions_feed(session)
+        route_id = self._route_id
+        return {
+            trip_id: {k: v for k, v in rec.items() if k != "route_id"}
+            for trip_id, rec in feed.items()
+            if rec.get("route_id") == route_id
+        }
 
     async def _fetch_realtime_by_trip(self, session) -> dict[str, dict[str, Any]]:
         """Return realtime predictions indexed by trip_id for our configured route."""
@@ -262,6 +364,11 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
             # 2) Realtime overlay
             realtime_by_trip = await self._fetch_realtime_by_trip(session)
 
+            # 2b) Live vehicle positions, joined on the same trip_id. Best
+            # effort: _fetch_positions_feed swallows its own failures, so an
+            # unavailable positions feed leaves the arrival times untouched.
+            positions_by_trip = await self._positions_for_route(session)
+
             trains: list[dict[str, Any]] = []
 
             for s in scheduled:
@@ -308,6 +415,11 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
                         "direction_id": s.get("direction_id"),
                         "service_id": s.get("service_id"),
                         "route_id": s.get("route_id") or ctx.route_id,
+                        # Live position, present only while this train is
+                        # actually reporting. Absent keys rather than stale
+                        # ones, so a consumer never plots a train that has
+                        # finished its run.
+                        **(positions_by_trip.get(trip_id) or {}),
                     }
                 )
 
@@ -458,6 +570,23 @@ class MetraTrainSensor(SensorEntity):
                     "route_id": train.get("route_id"),
                 }
             )
+
+            # Live position, published only while this train is reporting.
+            # Adding latitude and longitude is what lets Home Assistant plot
+            # the sensor on its map, so they are omitted rather than nulled
+            # when the train is not running: a null pair would place a marker
+            # at the equator, and a stale pair would leave one behind after
+            # the train finished.
+            if train.get("latitude") is not None:
+                base_attrs.update(
+                    {
+                        "latitude": train.get("latitude"),
+                        "longitude": train.get("longitude"),
+                        "course": train.get("course"),
+                        "current_stop_id": train.get("current_stop_id"),
+                        "position_age_s": train.get("position_age_s"),
+                    }
+                )
 
         return base_attrs
 
