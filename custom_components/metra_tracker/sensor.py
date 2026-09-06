@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -52,6 +53,35 @@ from .schedule import async_get_next_scheduled_trips
 # Per-trip entities are not an option: Metra publishes 662 UP-W trips and
 # 1,780 on ME across all service patterns.
 LIVE_TRAIN_SLOTS = 18
+
+# The /positions endpoint is SYSTEM-WIDE and takes no route parameter: one
+# request returns every reporting vehicle on every line, and each coordinator
+# filters to its own route afterwards. Measured 2026-09-03: 172 vehicles
+# across 9 routes in a single response.
+#
+# So the number of identical requests scaled with the number of config
+# entries. Two entries is the normal case, not an edge case - the integration
+# is directional, so a user typically has "home -> downtown" and the reverse -
+# and a second line doubles it again.
+#
+# The cache is therefore keyed on the FEED, not the route. One request per
+# cycle for the whole integration, however many entries or lines exist.
+#
+# Two designs were tried and rejected:
+#   - Gating the fetch on live-slot ownership. Simpler, and wrong: the
+#     non-owning entry's arrival sensors would silently lose their
+#     latitude/longitude, so one direction would appear on the map and the
+#     other would not.
+#   - Keying the cache per route. Plausible, and wrong for the same reason the
+#     problem exists: two entries on different lines get different keys and
+#     make two identical system-wide requests.
+#
+# TTL sits just under DEFAULT_SCAN_INTERVAL so a sibling polling within the
+# same cycle reuses the result while nothing is ever carried across two
+# cycles. Staleness stays visible regardless: position_age_s is computed from
+# the feed's own timestamps, not from when we fetched.
+_POSITIONS_CACHE_KEY = "_positions_feed_cache"
+_POSITIONS_CACHE_TTL = max(1, DEFAULT_SCAN_INTERVAL - 5)
 
 
 async def async_setup_entry(
@@ -282,8 +312,13 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
             slots[idx] = data
         return slots
 
-    async def _fetch_positions_by_trip(self, session) -> dict[str, dict[str, Any]]:
-        """Return live vehicle positions indexed by trip_id for our configured route.
+    async def _fetch_positions_feed(self, session) -> dict[str, dict[str, Any]]:
+        """Return EVERY reporting vehicle in the /positions feed, by trip_id.
+
+        Deliberately unfiltered. The endpoint takes no route parameter - one
+        request returns the whole system - so filtering here would mean every
+        route fetching the same payload separately. Each record carries its own
+        route_id and _positions_for_route selects from it.
 
         Mirrors _fetch_realtime_by_trip but reads the sibling /positions feed,
         which carries VehiclePosition records (lat/lon/bearing) rather than
@@ -318,10 +353,6 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("Could not fetch/decode positions feed.", exc_info=True)
             return {}
 
-        ctx = self._ctx
-        if ctx is None:
-            return {}
-
         feed_ts = int(getattr(feed.header, "timestamp", 0) or 0)
 
         for entity in feed.entity:
@@ -331,9 +362,12 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
             veh = entity.vehicle
             trip = veh.trip
 
-            # Most entities in this feed carry an empty route_id (deadheads and
-            # equipment moves); those are skipped by the route filter.
-            if (trip.route_id or "").strip() != ctx.route_id:
+            # Most vehicles in this feed carry an EMPTY route_id - 143 of 172
+            # in a sample taken 2026-09-03 - and cannot be attributed to a
+            # line at all. Dropped here rather than per route, since no route
+            # filter would ever claim them.
+            route_id = (trip.route_id or "").strip()
+            if not route_id:
                 continue
 
             trip_id = (trip.trip_id or "").strip()
@@ -348,12 +382,17 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
 
             veh_ts = int(getattr(veh, "timestamp", 0) or 0)
             positions[trip_id] = {
+                "route_id": route_id,
                 "latitude": round(float(lat), 6),
                 "longitude": round(float(lon), 6),
                 "bearing": (
                     round(float(pos.bearing)) if getattr(pos, "bearing", None) else None
                 ),
-                # Metra leaves speed at 0 in practice - kept for completeness.
+                # Metra does not set speed AT ALL - measured 0 of 28 attributed
+                # vehicles, 2026-09-05. Protobuf returns 0 for an unset field,
+                # so the falsy check below maps it to None correctly; the
+                # earlier note that Metra "leaves speed at 0" described the
+                # symptom rather than the cause.
                 "speed": (
                     round(float(pos.speed), 1) if getattr(pos, "speed", None) else None
                 ),
@@ -364,6 +403,38 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
             }
 
         return positions
+
+    async def _positions_for_route(self, session) -> dict[str, dict[str, Any]]:
+        """Positions for this route, from a feed fetched once per cycle.
+
+        The /positions endpoint is system-wide and takes no route parameter, so
+        the cache is keyed on the FEED, not on the route. Every coordinator in
+        the integration shares one request per cycle no matter how many config
+        entries or how many different lines are configured.
+
+        Keying it per route looked reasonable and was wrong: two entries on
+        different lines got different cache keys and made two identical
+        system-wide requests, which is the exact configuration this was
+        supposed to fix.
+        """
+        cache = self.hass.data.setdefault(DOMAIN, {})
+        now = time.monotonic()
+        cached = cache.get(_POSITIONS_CACHE_KEY)
+        if cached is not None and (now - cached[0]) < _POSITIONS_CACHE_TTL:
+            feed = cached[1]
+        else:
+            feed = await self._fetch_positions_feed(session)
+            # Cached even when empty. A failed or empty fetch is a real answer
+            # for this cycle, and retrying it once per sibling coordinator is
+            # the behaviour being removed.
+            cache[_POSITIONS_CACHE_KEY] = (now, feed)
+
+        route_id = self._route_id
+        return {
+            trip_id: {k: v for k, v in rec.items() if k != "route_id"}
+            for trip_id, rec in feed.items()
+            if rec.get("route_id") == route_id
+        }
 
     async def _async_update_data(self) -> dict[str, Any]:
         current_time = ha_now(self._tz)
@@ -406,8 +477,8 @@ class MetraArrivalsCoordinator(DataUpdateCoordinator):
             # 2) Realtime overlay
             realtime_by_trip = await self._fetch_realtime_by_trip(session)
 
-            # 2b) Live vehicle positions overlay (best-effort)
-            positions_by_trip = await self._fetch_positions_by_trip(session)
+            # 2b) Live vehicle positions overlay (best-effort, shared per route)
+            positions_by_trip = await self._positions_for_route(session)
 
             trains: list[dict[str, Any]] = []
 

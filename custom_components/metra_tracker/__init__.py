@@ -38,8 +38,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     domain_data = hass.data.get(DOMAIN, {})
     domain_data.pop(entry.entry_id, None)
 
-    owners = domain_data.get("_live_owner", {})
     route_id = (entry.data.get("line") or "").strip()
+
+    owners = domain_data.get("_live_owner", {})
     if route_id and owners.get(route_id) == entry.entry_id:
         owners.pop(route_id, None)
         sibling = next(
